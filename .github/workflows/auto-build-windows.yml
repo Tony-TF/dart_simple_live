@@ -1,0 +1,97 @@
+name: Auto Build Simple Live (Windows)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC 18:00 = 北京时间次日 02:00，每天检查一次上游 dev 分支
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.upstream.outputs.sha }}
+      short: ${{ steps.upstream.outputs.short }}
+      should_build: ${{ steps.gate.outputs.should_build }}
+    steps:
+      - name: Get latest upstream dev commit
+        id: upstream
+        run: |
+          SHA=$(git ls-remote https://github.com/xiaoyaocz/dart_simple_live.git refs/heads/dev | cut -f1)
+          test -n "$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this commit was already built
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="auto-${{ steps.upstream.outputs.short }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skip build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release for $TAG yet; build it."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout upstream dev at the new commit
+        uses: actions/checkout@v4
+        with:
+          repository: xiaoyaocz/dart_simple_live
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.38.x"
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Restore packages
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Install flutter_distributor
+        run: dart pub global activate flutter_distributor
+
+      - name: Build Windows packages
+        working-directory: simple_live_app
+        run: flutter_distributor package --platform windows --targets msix,zip --skip-clean
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-live-windows-${{ needs.check.outputs.short }}
+          path: |
+            simple_live_app/build/dist/*/*.zip
+            simple_live_app/build/dist/*/*.msix
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: auto-${{ needs.check.outputs.short }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Simple Live 自动构建 $TAG" \
+            --notes "GitHub Actions 自动编译的 Windows 版。上游：xiaoyaocz/dart_simple_live，分支：dev，提交：$SHA" \
+            simple_live_app/build/dist/*/*.zip
